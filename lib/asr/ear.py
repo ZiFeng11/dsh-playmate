@@ -40,6 +40,15 @@ SR = 16000
 BLOCK = 0.1
 TAG_RE = re.compile(r"<\|[^|]+\|>")
 
+# 认人闸：只让主人说的话进来（2026-12-12 加）
+try:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from speaker_gate import SpeakerGate
+    SPEAKER = SpeakerGate()
+except Exception as _e:  # 没有模型也要能听
+    SPEAKER = None
+    print(f"[gate] 声纹模块没起来：{_e}", flush=True)
+
 import tempfile
 
 _LOG_DIR = pathlib.Path(tempfile.gettempdir()) / "dsh-playmate"
@@ -172,18 +181,53 @@ class Ear:
 
     @staticmethod
     def meaningful(text):
-        """只有标点/空白的结果不算话（实测：一声杂音会被识别成 '。'）。"""
-        return re.search(r"[0-9A-Za-z一-鿿]", text or "") is not None
+        """太短的结果不算话。
+
+        原来只滤「纯标点 / 空白」——一声杂音常被识别成「。」。但单字的误识别率
+        同样高：环境音常被认成「嗯」「好」，然后整条投递出去，等于凭空多了一轮
+        没人说过的对话。
+
+        改成要求至少两个实字（汉字 / 字母 / 数字）。代价是真正只说一个字时也会
+        被丢掉——「嗯」「好」这类一字回应听不到了；更想要那种极短回应的话，把
+        下面的 2 改回 1 即可。
+        """
+        core = re.findall(r"[0-9A-Za-z一-鿿]", text or "")
+        return len(core) >= 2
 
     def transcribe_and_send(self, buf):
         if len(buf) * BLOCK < 0.45:
             log(f"太短（{len(buf) * BLOCK:.2f}s），丢掉")
             return
         audio = np.concatenate(buf) if buf else np.zeros(0)
+        # 采样存档（2026-12-12：拿主人自己的麦上声音重新注册声纹用）
+        save_dir = os.environ.get("PLAY_SAVE_DIR", "")
+        if save_dir:
+            try:
+                os.makedirs(save_dir, exist_ok=True)
+                p = os.path.join(save_dir, time.strftime("u_%Y%m%d_%H%M%S.wav"))
+                with wave.open(p, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(SR)
+                    w.writeframes((np.clip(audio, -1, 1) * 32767.0).astype(np.int16).tobytes())
+                log(f"存档 {p}")
+            except Exception as e:
+                log(f"存档失败：{e}")
+        # 先认人：只放号里有数据的人进来，并在文字前面标明是谁说的
+        try:
+            ok, score, who = SPEAKER.allow(audio, SR) if SPEAKER is not None else (True, -1.0, "")
+        except Exception as e:
+            ok, score, who = True, -1.0, f"gate-exc:{e}"
+        if not ok:
+            log(f"没认出来（最像 {who}，相似度 {score:.3f}），丢掉")
+            return
         text = self.asr(audio)
         if not self.meaningful(text):
             log(f"没有实际内容（{text!r}），不发送")
             return
+        if who:
+            log(f"认出来了：{who}（{score:.3f}）")
+            text = f"【{who}说的】{text}"
         self.send(text)
 
     # ---- 常驻听 ----
@@ -328,11 +372,23 @@ class Ear:
             except Exception as e:
                 log(f"录音出错：{e}")
                 continue
+            # 不管这一条有没有成功，都把 ctl 写回 stop：
+            # 浮窗那边是以控制文件为准的，不写回它就一直以为还在录，
+            # 下一次按下会写 stop 而不是新令牌 —— 热键就"没反应"了（2026-11-04 的坑）。
+            def _release_ctl():
+                try:
+                    if self.ctl:
+                        self.ctl.write_text("stop", encoding="utf-8")
+                except Exception:
+                    pass
+
             if not speech_seen:
                 log("只录到底噪，没有讲话，丢掉")
+                _release_ctl()
                 continue
             log(f"结束：{len(buf) * BLOCK:.1f}s，开始识别")
             self.transcribe_and_send(buf)
+            _release_ctl()
 
 
 def claim_port(port=7872):

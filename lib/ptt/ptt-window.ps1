@@ -141,7 +141,27 @@ $form.Add_Pressed({
   $now = [DateTime]::Now
   if (($now - $script:lastPress).TotalMilliseconds -lt 1200) { return }
   $script:lastPress = $now
-  if ($script:recording) {
+  # 以**控制文件**为准，不信本地那个 recording 变量：
+  # 引擎说完自动结束时会自己写回 stop，而窗口这边不知道，
+  # 于是它以为还在录，下一次按下就写 stop ——热键就"没反应"了（2026-11-04 的坑）。
+  $cur = ''
+  try {
+    if (Test-Path $Ctl) { $cur = ([IO.File]::ReadAllText($Ctl)).Trim() }
+  } catch { $cur = '' }
+
+  # 只有"刚刚那个 start 还热着"（3 秒内）才算手动停止；
+  # 更早的 start 说明那一段已经录完（引擎会自动收尾），这一下是新的一段。
+  # 不这么判的话，引擎万一没写回 stop，第二下就会写成 stop —— 表现是热键失灵。
+  $freshStart = $false
+  if ($cur -like 'start:*') {
+    try {
+      $ts = [int64]($cur.Split(':')[1])
+      $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $ts
+      if ($ageMs -ge 0 -and $ageMs -lt 3000) { $freshStart = $true }
+    } catch { $freshStart = $false }
+  }
+
+  if ($freshStart) {
     [void](Write-Ctl 'stop')
     $script:recording = $false
     if ($Beep -eq 1) { Beep 620 90 }
