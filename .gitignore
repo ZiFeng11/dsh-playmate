@@ -12,3 +12,7 @@ dsh-playmate/
 ear.log
 ear.mode
 t.txt
+
+__pycache__/
+*.pyc
+_bak-*/

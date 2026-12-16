@@ -135,6 +135,31 @@ git clone https://github.com/ZiFeng11/dsh-playmate
 
 TTS 服务需要接受 `POST {text}`；如果你的服务另有 `/health`，环境自检会用它探活。
 
+### 流式「念出来」（0.2.0 新增）
+
+回答还在往外吐字时，插件就按短语切开、一句一句 POST 到 `ttsUrl`，让第一句先出声：
+
+```
+POST ttsUrl  {"text":"...", "turn":"<id>", "seq":1}
+```
+
+- `turn`：同一轮回答的片段共用；换了一轮（`turn` 变了）时，TTS 端可以丢掉上一轮还没放完的队列
+- `seq`：这一轮里的第几段（从 1 开始）
+
+不带 `turn`/`seq` 也能用——只是不排队，可能叠音。切句规则：首句在标点处、权重够 10 就切；
+后面的句子遇硬标点（句号等，权重 ≥10）或软标点（逗号等，权重 ≥40）切；只有标点的碎片不送 TTS。
+
+**DSH 0.3 登录态**：0.3 起 `/api` 插件路由要浏览器 cookie。`ear.py` 会从 DSH 启动日志里那行
+`dsh web: http://127.0.0.1:PORT/?token=...` 读 token 换一张 cookie；日志默认位置
+`%APPDATA%/dsh-tauri/logs/desktop.log`，可用 `PLAY_WEB_TOKEN_LOG` 环境变量改。
+
+**声纹闸 / 播放标记的路径**（都不写死）：
+
+- 声纹：默认 `~/.dsh/playmate/sv/friends.json` 和 `~/.dsh/playmate/sv_tools/sv_compare.py`；
+  可用 `PLAYMATE_SV_DIR` / `PLAYMATE_SV_FRIENDS` / `PLAYMATE_SV_TOOLS` 指到别处
+- 播放标记（TTS 正在出声时写一个文件，耳朵看到就不收音）：默认
+  `<系统临时目录>/playmate-speaking.flag`，可用 `PLAY_SPEAKING_FLAG` 改
+
 ---
 
 ## 接口

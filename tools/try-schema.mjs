@@ -1,9 +1,15 @@
 /**
  * 用宿主自己的校验器试 schema，省掉"改一版重启一次"的来回。
- * 跑法：node tools/try-schema.mjs
+ * 跑法：设好 DSH_TOOLS_PATH 环境变量，指向你机器上宿主装的
+ *       @deepseek-ai/dsh-tools/lib/index.js
+ *       node tools/try-schema.mjs
  */
-const HOST = 'C:/Users/紫枫/AppData/Local/DSH Tauri/resources/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
-const mod = await import('file:///' + HOST)
+const HOST = process.env.DSH_TOOLS_PATH
+if (!HOST) {
+  console.error('请先设 DSH_TOOLS_PATH，指向宿主里的 @deepseek-ai/dsh-tools/lib/index.js')
+  process.exit(1)
+}
+const mod = await import('file:///' + HOST.replace(/\\/g, '/'))
 const { assertSupportedJsonSchema } = mod
 console.log('可用导出里有 assertSupportedJsonSchema:', typeof assertSupportedJsonSchema === 'function')
 

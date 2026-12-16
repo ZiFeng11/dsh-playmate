@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.2.0
+
+### 新增：流式「念出来」+ 更快开口
+
+- **按短语流式送 TTS**：回答流式吐出时就切句（抄自 ChAr11eG/dsh-realtime-voice 的切句，MIT，见
+  `lib/phrases.mjs`），每切出一句马上 POST 到 `ttsUrl`，带 `turn`/`seq` 让 TTS 端排队、边合成边播
+- `ear.py` 改成**两段式 VAD**：静音 0.2 秒先提前识别一次；像问句就把收尾等待压到 0.3 秒
+- 只带标点的碎片（「）」这种）不再送 TTS
+- **DSH 0.3 修复**：`/api` 插件路由要 cookie 了（401），ear.py 现在从启动日志的 `?token=` 换 cookie
+- 声纹闸的路径改成可配（`PLAYMATE_SV_*` 环境变量），不再写死任何本机路径
+
+### 修
+
+- `assistant-output` 钩子里引用了不存在的 `streams`/`hear`，一直被 catch 吞掉 → 现在真正接上
+- 旧的 `assistant/message` 只念整段开头 80 字；现在整轮都念（分段流式）
+
 ## 0.1.1
 
 ### 修掉的（都是"看起来没反应"那一类）

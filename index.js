@@ -17,6 +17,7 @@ import { join, dirname } from 'node:path'
 import { createPttWindow } from './lib/ptt-window.mjs'
 import { sessionLabel } from './lib/session-label.mjs'
 import { createHear } from './lib/hear.mjs'
+import { firstPhrase, nextPhrase, stripThink, cleanSpeech } from './lib/phrases.mjs'
 import { createWatch } from './lib/watch.mjs'
 import { homedir } from 'node:os'
 
@@ -174,7 +175,7 @@ const CONFIG_FIELDS = {
   targetMode: { kind: 'enum', values: ['auto', 'fixed'], label: '语音送到', hint: 'fixed=只进固定会话（防串台）；auto=跟随最近活动的会话' },
   targetSessionId: { kind: 'string', max: 120, label: '固定会话 id', hint: 'targetMode=fixed 时用；在下面的下拉里选' },
   showPill: { kind: 'enum', values: ['true', 'false'], label: '录音时显示小条', hint: 'false=不显示，只用提示音（热键模式下推荐）' },
-  msCacheDir: { kind: 'string', max: 400, label: '模型缓存目录', hint: '留空用系统默认；如果引擎报 model not registered，把它指到可写目录（例如 D:/mc/mscache）' },
+  msCacheDir: { kind: 'string', max: 400, label: '模型缓存目录', hint: '留空用系统默认；如果引擎报 model not registered，把它指到一个自己有写权限的目录' },
   asrModel: { kind: 'string', max: 200, label: '识别模型', hint: '默认 iic/SenseVoiceSmall（快、够用）；长句同音字容易错，可换成更大的模型，见 README「识别精度」' },
   speakChars: { kind: 'number', min: 10, max: 600, label: '念多少字', hint: '默认 80（约 40 个汉字）；只念回答的开头这一段' },
   speakMidChars: { kind: 'number', min: 10, max: 600, label: '过程话念多少字', hint: '默认 40；一轮中间那些短句用这个上限，最终回复仍用上面那条' },
@@ -785,6 +786,8 @@ function registerEar(ctx) {
           /* 拿不到就算了 */
         }
       })
+      // agent/assistant-output 的处理挪到 registerHear 里（同一条流式切句链路），
+      // 原来这里引用了不存在的 streams / hear，一直被 catch 吞掉。
       host.on?.('agent/turn-stopping', (payload) => {
         try {
           mod0.rememberActiveSession(String(payload?.agent?.session?.id ?? ''))
@@ -863,48 +866,219 @@ function registerHear(ctx) {
       } catch {
         /* 记不上不影响 */
       }
+      try {
+        fileLog(m)
+      } catch {
+        /* 文件也写不进去就算了，绝不能拖累声音 */
+      }
     }
     const hear = createHear({ getState: readState, log })
-    /** 每个会话这一轮攒下来的回答文字 */
-    const drafts = new Map()
+    log('[dsh-playmate/hear] 模块挂载（流式切句版）')
 
-    /** 只念目标会话的话；limit 为空 = 用「念多少字」 */
-    const speakIfTarget = (sid, text, limit) => {
-      if (String(text ?? '').trim() === '') return
+    /**
+     * 2026-12-16 抄了 dsh-realtime-voice 的「按短语流式交给 TTS」：
+     *   - agent/assistant-stream 的文字边流边攒，能切出一句就立刻送 TTS（带 turn/seq 排队）
+     *   - 整段回答（assistant/message / assistant-output）来了：流式已经念过的只补剩下的部分
+     *   - 没有流式、整段一次来的，也照样按短语分着送，首句先出声
+     * 送 TTS 走的还是 hear.speak（ttsUrl），只是 body 里多了 turn/seq，让适配器排队、边合成边播。
+     */
+    const spoken = new Set()
+    const streamStates = new Map() // sid -> { turn, text, taken, split, seq, spoke, done }
+
+    const extractText = (message) => {
+      if (!message) return ''
+      const content = message.content ?? message.blocks ?? message.parts
+      if (typeof content === 'string') return content
+      if (Array.isArray(content)) {
+        return content
+          .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text)
+          .join('')
+      }
+      return ''
+    }
+
+    const targetOk = (state, sid) => {
+      if (state.targetMode === 'fixed' && String(state.targetSessionId ?? '') !== '' && sid !== state.targetSessionId) return false
+      return true
+    }
+
+    let turnSeq = 0
+    const newStreamState = (sid) => {
+      const st = {
+        turn: `${Date.now()}-${String(++turnSeq)}`,
+        text: '',
+        taken: 0,
+        split: firstPhrase,
+        seq: 0,
+        spoke: false,
+        done: false,
+      }
+      streamStates.set(sid, st)
+      return st
+    }
+
+    // 把文字喂进切句器；切出一句就立刻送去排队
+    const feedText = (sid, st, more) => {
+      if (!more) return
+      st.text += more
       const state = readState()
-      // 固定会话时，只念那个会话的回答，别把别的窗口的话念出来
-      if (state.targetMode === 'fixed' && String(state.targetSessionId ?? '') !== '' && sid !== state.targetSessionId) return
-      void hear.speak(text, limit)
+      if (state.hear !== true) return
+      if (sid !== '' && !targetOk(state, sid)) return
+      const visible = stripThink(st.text)
+      for (;;) {
+        const rest = visible.slice(st.taken)
+        const end = st.split(rest)
+        if (end === null) break
+        const phrase = cleanSpeech(rest.slice(0, end))
+        st.taken += end
+        st.split = nextPhrase
+        // 只有标点/括号的碎片（如「）」「——」）不送 TTS：念出来是怪声
+        if (!phrase || !/[\p{L}\p{N}]/u.test(phrase)) continue
+        st.seq += 1
+        st.spoke = true
+        void hear.speak(phrase, 0, { raw: true, turn: st.turn, seq: st.seq })
+      }
+    }
+
+    // 收尾：把最后没标点的尾巴也念掉
+    const flushText = (sid, st) => {
+      const state = readState()
+      if (state.hear !== true) return
+      if (sid !== '' && !targetOk(state, sid)) return
+      const visible = stripThink(st.text)
+      const rest = cleanSpeech(visible.slice(st.taken))
+      if (rest) {
+        st.seq += 1
+        st.spoke = true
+        void hear.speak(rest, 0, { raw: true, turn: st.turn, seq: st.seq })
+        st.taken = visible.length
+      }
+    }
+
+    // 整段文字进来：流式已经念过的只补差量；没有流式就按短语整段送
+    const speakWhole = (sid, fullText) => {
+      const visible = stripThink(fullText)
+      if (!visible.trim()) return
+      const st = streamStates.get(sid)
+      if (st && st.spoke) {
+        const streamed = stripThink(st.text)
+        if (visible.startsWith(streamed)) {
+          feedText(sid, st, visible.slice(streamed.length))
+          flushText(sid, st)
+          st.done = true
+          return
+        }
+        // 对不上（流式只来了片段之类）：找公共前缀，只补还没念过的
+        let n = 0
+        while (n < visible.length && n < streamed.length && visible[n] === streamed[n]) n += 1
+        st.taken = Math.min(st.taken, n)
+        feedText(sid, st, visible.slice(n))
+        flushText(sid, st)
+        st.done = true
+        return
+      }
+      const ns = newStreamState(sid)
+      feedText(sid, ns, visible)
+      flushText(sid, ns)
+      ns.done = true
+    }
+
+    const longestString = (obj, depth = 0) => {
+      if (depth > 4 || obj === null || obj === undefined) return ''
+      if (typeof obj === 'string') return obj
+      if (typeof obj !== 'object') return ''
+      let best = ''
+      for (const v of Object.values(obj)) {
+        const cand = longestString(v, depth + 1)
+        if (cand.length > best.length) best = cand
+      }
+      return best
     }
 
     try {
+      let seenTypes = 0
+      // 流式：text-delta 一句一句往 TTS 送
       host.on?.('agent/assistant-stream', (payload) => {
-        const sid = String(payload?.agent?.session?.id ?? '')
-        if (sid === '') return
-        const frame = payload?.frame
-        if (frame?.type === 'start') {
-          // 一轮里模型常分好几段说（先给一句、调工具、再补结论）。原来这里直接
-          // set(sid, '')，等于每开一段就把上一段抹掉，最终只剩最后一段被念出来。
-          // 现在改成：开新段之前，先把上一段按「过程话」的上限念出去。
-          const prev = drafts.get(sid) ?? ''
-          if (prev.trim() !== '') {
-            const mid = Number(readState().speakMidChars)
-            speakIfTarget(sid, prev, Number.isFinite(mid) && mid > 0 ? mid : 40)
+        try {
+          const sid = String(payload?.agent?.session?.id ?? '')
+          if (sid === '') return
+          const frame = payload?.frame
+          const kind = String(frame?.chunk?.type ?? '')
+          if (frame?.type === 'start') {
+            newStreamState(sid)
+            return
           }
-          drafts.set(sid, '')
-          return
+          // 只收 text-delta；reasoning-delta 是思考过程，不要
+          if (frame?.type === 'chunk' && kind === 'text-delta' && typeof frame.chunk.text === 'string') {
+            let st = streamStates.get(sid)
+            if (!st || st.done) st = newStreamState(sid)
+            feedText(sid, st, frame.chunk.text)
+          }
+        } catch { /* 兜底路径不能影响会话 */ }
+      })
+      host.on?.('session/event', (arg1, arg2) => {
+        try {
+          // 两种签名都兼容：ctx.on('session/event', (session, event)) 或 (payload)
+          const session = arg2 !== undefined ? arg1 : (arg1?.session ?? null)
+          const event = arg2 !== undefined ? arg2 : (arg1?.event ?? arg1)
+          if (!event) return
+          if (seenTypes < 6) {
+            seenTypes += 1
+            log(`[dsh-playmate/hear] session/event type=${String(event.type ?? '?')}`)
+          }
+          if (event.type !== 'assistant/message') return
+          const sid = String(session?.id ?? event.sessionId ?? '')
+          const key = `${sid}:${event.seq ?? ''}`
+          if (spoken.has(key)) return
+          const rawMsg = event.message ?? event.data?.message ?? event.data
+          const text = extractText(rawMsg)
+          log(`[dsh-playmate/hear] assistant/message ${text.length} 字`)
+          if (text.length === 0) {
+            try {
+              log(`[dsh-playmate/hear] 空文本 keys=${Object.keys(rawMsg ?? {}).join(',')} keys2=${Object.keys(event.data ?? {}).join(',')} sample=${JSON.stringify(rawMsg).slice(0, 260)}`)
+            } catch { /* 只是诊断 */ }
+          }
+          if (text.trim().length < 4) return
+          const state = readState()
+          if (state.hear !== true) return
+          if (sid !== '' && !targetOk(state, sid)) return
+          spoken.add(key)
+          if (spoken.size > 200) spoken.clear()
+          speakWhole(sid, text)
+        } catch (e) {
+          log(`[dsh-playmate/hear] assistant/message 处理失败：${e?.message ?? e}`)
         }
-        if (frame?.type === 'chunk' && frame.chunk?.type === 'text-delta' && typeof frame.chunk.text === 'string') {
-          drafts.set(sid, (drafts.get(sid) ?? '') + frame.chunk.text)
+      })
+      // 整轮产物（text-delta 不完整时，这里给的是完整回答）
+      host.on?.('agent/assistant-output', (payload) => {
+        try {
+          const sid = String(payload?.agent?.session?.id ?? '')
+          const text = longestString(payload?.output ?? payload?.message ?? payload)
+          log(`[dsh-playmate/hear] assistant-output ${text.length} 字`)
+          if (!text || text.length < 4) return
+          const state = readState()
+          if (state.hear !== true) return
+          if (sid !== '' && !targetOk(state, sid)) return
+          speakWhole(sid, text)
+        } catch (e) {
+          log(`[dsh-playmate/hear] assistant-output 处理失败：${e?.message ?? e}`)
         }
+      })
+      host.on?.('agent/turn-stopping', (payload) => {
+        try {
+          const sid = String(payload?.agent?.session?.id ?? '')
+          const st = streamStates.get(sid)
+          if (!st || st.done) {
+            streamStates.delete(sid)
+            return
+          }
+          flushText(sid, st)
+          st.done = true
+          log(`[dsh-playmate/hear] 兜底收尾：${st.text.length} 字`)
+        } catch { /* 同上 */ }
       })
 
-      host.on?.('agent/turn-stopping', (payload) => {
-        const sid = String(payload?.agent?.session?.id ?? '')
-        const text = drafts.get(sid) ?? ''
-        drafts.delete(sid)
-        speakIfTarget(sid, text)
-      })
       log('[dsh-playmate/hear] 已挂上会话输出钩子')
     } catch (e) {
       log(`[dsh-playmate/hear] 挂钩子失败：${e?.message ?? e}`)

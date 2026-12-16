@@ -13,12 +13,14 @@ SetWindowsHookEx 直接失败、keyboard 库也收不到）——热键这条路
   python ear.py --mode ptt --ctl D:/path/ptt.ctl --host http://127.0.0.1:3080
 """
 import argparse
+import http.cookiejar
 import json
 import os
 import pathlib
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 import wave
 
@@ -36,8 +38,56 @@ if _ms_cache:
 import numpy as np  # noqa: E402
 import sounddevice as sd  # noqa: E402
 
+# DSH 0.3 起 /api 插件路由要浏览器登录态（cookie）。启动日志里那行
+#   dsh web: http://127.0.0.1:3080/?token=xxx
+# 的 token 能换一个 cookie —— 拿到之后，ear.py 的 /api/playmate/heard 才不再 401。
+# 2026-12-16：之前一直是 401（主人说"麦克风收不进去"），根因就是这个。
+_WEB_TOKEN_LOG = os.environ.get(
+    "PLAY_WEB_TOKEN_LOG",
+    os.path.join(os.environ.get("APPDATA", ""), "dsh-tauri", "logs", "desktop.log"),
+)
+_WEB_OPENER = None
+
+
+def _token_from_log():
+    try:
+        with open(_WEB_TOKEN_LOG, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()[-4000:]
+        for line in reversed(lines):
+            m = re.search(r"dsh web:\s*(http\S+?)\?token=([\w-]+)", line)
+            if m:
+                return m.group(1), m.group(2)
+    except Exception:
+        pass
+    return "", ""
+
+
+def web_opener(host):
+    """带 cookie 的 opener：用启动日志里的 token 换一张登录态。"""
+    global _WEB_OPENER
+    if _WEB_OPENER is not None:
+        return _WEB_OPENER
+    base, token = _token_from_log()
+    if not base or not token:
+        return None
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        op.open(base.rstrip("/") + "/?token=" + token, timeout=5).read()
+    except Exception:
+        pass
+    if len(jar) == 0:
+        return None
+    _WEB_OPENER = op
+    return op
+
 SR = 16000
 BLOCK = 0.1
+# 声音输出那边正在播放时留下的标记文件（自己的 TTS 适配器写它，耳朵看到就不收音）
+# 路径可以 PLAY_SPEAKING_FLAG 环境变量改，默认在系统临时目录下。
+SPEAKING_FLAG = os.environ.get(
+    "PLAY_SPEAKING_FLAG", os.path.join(tempfile.gettempdir(), "playmate-speaking.flag")
+)
 TAG_RE = re.compile(r"<\|[^|]+\|>")
 
 # 认人闸：只让主人说的话进来（2026-12-12 加）
@@ -205,14 +255,30 @@ class Ear:
     def send(self, text):
         if not text:
             return
+        global _WEB_OPENER
         body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(self.host + "/api/playmate/heard", data=body,
                                      headers={"Content-Type": "application/json; charset=utf-8"})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                log(f"发送 -> {r.read().decode('utf-8', 'ignore')[:120]}")
-        except Exception as e:
-            log(f"发送失败：{e}")
+        for attempt in (1, 2):
+            try:
+                op = web_opener(self.host)
+                if op is not None:
+                    with op.open(req, timeout=10) as r:
+                        log(f"发送 -> {r.read().decode('utf-8', 'ignore')[:120]}")
+                else:
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        log(f"发送 -> {r.read().decode('utf-8', 'ignore')[:120]}")
+                return
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 1:
+                    # 换了 token（DSH 重启过）——丢掉旧 cookie 再换一次
+                    _WEB_OPENER = None
+                    continue
+                log(f"发送失败：{e}")
+                return
+            except Exception as e:
+                log(f"发送失败：{e}")
+                return
 
     @staticmethod
     def meaningful(text):
@@ -233,9 +299,14 @@ class Ear:
         if len(buf) * BLOCK < 0.45:
             log(f"太短（{len(buf) * BLOCK:.2f}s），丢掉")
             return
+        # 自己在说话的时候不收音（防回声：音箱里的声音被当成主人说的再注入一遍）
+        if os.path.exists(SPEAKING_FLAG):
+            log("自己在说话，这段忽略")
+            return
         audio = np.concatenate(buf) if buf else np.zeros(0)
 
-        # 采样存档（2026-12-12：拿主人自己的麦上声音重新注册声纹用）        save_dir = os.environ.get("PLAY_SAVE_DIR", "")
+        # 采样存档（2026-12-12：拿主人自己的麦上声音重新注册声纹用）
+        save_dir = os.environ.get("PLAY_SAVE_DIR", "")
         if save_dir:
             try:
                 os.makedirs(save_dir, exist_ok=True)
@@ -278,7 +349,14 @@ class Ear:
     # ---- 常驻听 ----
     def run_always(self):
         log("=== 开始常听（说完自动发送） ===")
+        # 2026-12-16 抄 dsh-realtime-voice 的两段式 VAD：
+        #   - 静音 0.2s 先「提前识别」一次（early）：结果像问句就把收尾的等待压短
+        #   - 普通句子等满 silenceMs 才收尾
         buf, speaking, quiet, voiced = [], False, 0, 0
+        early_done, early_question = False, False
+        early_blocks = max(1, int(round(0.2 / BLOCK)))
+        question_blocks = max(early_blocks + 1, int(round(0.3 / BLOCK)))
+        question_re = re.compile(r"([？?]|吗|呢|么)\s*$")
         peak, last_report = 0.0, time.time()
         with sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=int(SR * BLOCK)) as stream:
             # 先量 1.5 秒环境底噪，自动定阈值。
@@ -315,6 +393,7 @@ class Ear:
                         voiced += 1
                         if voiced >= 2:
                             speaking, buf, quiet = True, [mono], 0
+                            early_done, early_question = False, False
                             log(f"听到说话（{level:.3f}）")
                     else:
                         voiced = 0
@@ -322,10 +401,26 @@ class Ear:
                 # 已经在说话：攒帧，静音够了就收尾
                 buf.append(mono)
                 quiet = 0 if loud else quiet + 1
-                if quiet >= self.silence_blocks or len(buf) >= self.max_blocks:
+                if loud:
+                    # 又开口了：上一回的提前识别作废
+                    early_done, early_question = False, False
+                elif not early_done and quiet >= early_blocks:
+                    # 提前识别一次：只为判断"是不是问句"
+                    early_done = True
+                    try:
+                        snap = np.concatenate(buf)
+                        probe = self.asr(snap)
+                        early_question = bool(question_re.search(probe or ""))
+                        log(f"提前识别（静音 {quiet * BLOCK:.1f}s）-> {probe!r}  问句={early_question}")
+                    except Exception as e:
+                        early_question = False
+                        log(f"提前识别失败：{e}")
+                limit = question_blocks if early_question else self.silence_blocks
+                if quiet >= limit or len(buf) >= self.max_blocks:
                     log(f"一句结束（{len(buf) * BLOCK:.1f}s）")
                     self.transcribe_and_send(buf)
                     speaking, buf, quiet, voiced = False, [], 0, 0
+                    early_done, early_question = False, False
 
     # ---- 按住说 ----
     def run_ptt(self):

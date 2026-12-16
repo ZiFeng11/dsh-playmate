@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 初始化本地仓库并推送到 GitHub。token 从环境变量 GHP 读，不写进任何文件。
 set -u
-cd "C:/Users/紫枫/.dsh/ungrouped/dsh-playmate" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 REPO="ZiFeng11/dsh-playmate"
 TOKEN="${GHP:?需要 GHP 环境变量}"

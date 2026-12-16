@@ -16,9 +16,14 @@ import wave
 
 import numpy as np
 
-SV_DIR = r"D:/xi_whale/models/sv"
-FRIENDS = os.path.join(SV_DIR, "friends.json")
-TOOLS = r"D:/xi_whale/tools"
+# 路径不写死：默认放在 ~/.dsh/playmate 下，也可以用环境变量改。
+#   PLAYMATE_SV_DIR    声纹目录（里面放 friends.json 和 campplus.onnx）
+#   PLAYMATE_SV_FRIENDS friends.json 的完整路径（可选）
+#   PLAYMATE_SV_TOOLS   放 sv_compare.py 的目录（可选）
+_HOME = os.path.expanduser("~")
+SV_DIR = os.environ.get("PLAYMATE_SV_DIR") or os.path.join(_HOME, ".dsh", "playmate", "sv")
+FRIENDS = os.environ.get("PLAYMATE_SV_FRIENDS") or os.path.join(SV_DIR, "friends.json")
+TOOLS = os.environ.get("PLAYMATE_SV_TOOLS") or os.path.join(_HOME, ".dsh", "playmate", "sv_tools")
 DEFAULT_THRESHOLD = 0.55
 
 
@@ -85,4 +90,5 @@ class SpeakerGate:
                 return True, best_score, best_name
             return False, best_score, "unknown"
         except Exception as e:
-            return True, -1.0, ""
+            # 2026-12-12 主人发现电视声被当成他录进去了：认不出来就一律不放行（fail-closed）
+            return False, -1.0, "gate-error"
