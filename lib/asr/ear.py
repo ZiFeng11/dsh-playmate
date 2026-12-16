@@ -19,6 +19,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -98,8 +99,6 @@ try:
 except Exception as _e:  # 没有模型也要能听
     SPEAKER = None
     print(f"[gate] 声纹模块没起来：{_e}", flush=True)
-
-import tempfile
 
 # ---- 长句分段识别 ------------------------------------------------------
 # 为什么：SenseVoiceSmall 训练以短句为主，一段话越长，解码时注意力越摊薄，
